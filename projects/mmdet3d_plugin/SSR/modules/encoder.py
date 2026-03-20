@@ -10,6 +10,7 @@ from mmcv.cnn.bricks.transformer import TransformerLayerSequence
 from mmcv.runner import force_fp32, auto_fp16
 import numpy as np
 import torch
+import torch.nn as nn
 import cv2 as cv
 import mmcv
 from mmcv.utils import TORCH_VERSION, digit_version
@@ -30,7 +31,7 @@ class BEVFormerEncoder(TransformerLayerSequence):
             `LN`.
     """
 
-    def __init__(self, *args, pc_range=None, num_points_in_pillar=4, return_intermediate=False, dataset_type='nuscenes',
+    def __init__(self, *args, pc_range=None, num_points_in_pillar=4, return_intermediate=False, dataset_type='nuscenes', num_register=32,
                  **kwargs):
 
         super(BEVFormerEncoder, self).__init__(*args, **kwargs)
@@ -39,6 +40,15 @@ class BEVFormerEncoder(TransformerLayerSequence):
         self.num_points_in_pillar = num_points_in_pillar
         self.pc_range = pc_range
         self.fp16_enabled = False
+        
+        # ====== Register Token ======
+        self.num_register = num_register
+        self.embed_dims = self.layers[0].embed_dims  # 从已有layer获取维度
+        
+        # 初始化register
+        self.register_tokens = nn.Parameter(
+            torch.randn(self.num_register, self.embed_dims) * 1e-3
+        )
 
     @staticmethod
     def get_reference_points(H, W, Z=8, num_points_in_pillar=4, dim='3d', bs=1, device='cuda', dtype=torch.float):
@@ -201,8 +211,12 @@ class BEVFormerEncoder(TransformerLayerSequence):
             hybird_ref_2d = torch.stack([ref_2d, ref_2d], 1).reshape(
                 bs*2, len_bev, num_bev_level, 2)
 
+                # ====== 初始化 register ======
+        register = self.register_tokens.unsqueeze(0).expand(bs, -1, -1)
+        # register: [bs, 16, 256]
+        
         for lid, layer in enumerate(self.layers):
-            output = layer(
+            output, register = layer(
                 bev_query,
                 key,
                 value,
@@ -217,6 +231,7 @@ class BEVFormerEncoder(TransformerLayerSequence):
                 reference_points_cam=reference_points_cam,
                 bev_mask=bev_mask,
                 prev_bev=prev_bev,
+                register=register,
                 **kwargs)
 
             bev_query = output
@@ -224,9 +239,9 @@ class BEVFormerEncoder(TransformerLayerSequence):
                 intermediate.append(output)
 
         if self.return_intermediate:
-            return torch.stack(intermediate)
+            return torch.stack(intermediate), register
 
-        return output
+        return output, register
 
 
 @TRANSFORMER_LAYER.register_module()
@@ -270,6 +285,25 @@ class BEVFormerLayer(MyCustomBaseTransformerLayer):
             ffn_num_fcs=ffn_num_fcs,
             **kwargs)
         self.fp16_enabled = False
+        # ====== Register 交互模块 ======
+        embed_dims = attn_cfgs[0]['embed_dims'] if isinstance(attn_cfgs, list) else attn_cfgs['embed_dims']
+ 
+        # TSA 之后：BEV 从 register 读取全局上下文
+        self.reg_to_bev = nn.MultiheadAttention(
+            embed_dim=embed_dims, num_heads=8,
+            batch_first=True, dropout=0.0)
+        self.reg_to_bev_norm = nn.LayerNorm(embed_dims)
+ 
+        # SCA 之后：register 从 BEV 提取全局摘要
+        self.bev_to_reg = nn.MultiheadAttention(
+            embed_dim=embed_dims, num_heads=8,
+            batch_first=True, dropout=0.0)
+        self.bev_to_reg_norm = nn.LayerNorm(embed_dims)
+ 
+        for m in [self.reg_to_bev, self.bev_to_reg]:
+            for p in m.parameters():
+                if p.dim() > 1:
+                    nn.init.xavier_uniform_(p)
         assert len(operation_order) == 6
         assert set(operation_order) == set(
             ['self_attn', 'norm', 'cross_attn', 'ffn'])
@@ -293,6 +327,7 @@ class BEVFormerLayer(MyCustomBaseTransformerLayer):
                 spatial_shapes=None,
                 level_start_index=None,
                 prev_bev=None,
+                register=None,
                 **kwargs):
         """Forward function for `TransformerDecoderLayer`.
 
@@ -363,6 +398,15 @@ class BEVFormerLayer(MyCustomBaseTransformerLayer):
                     **kwargs)
                 attn_index += 1
                 identity = query
+                
+                # ====== TSA 之后：register 向 BEV 注入全局上下文 ======
+                if register is not None:
+                    delta_bev, _ = self.reg_to_bev(
+                        query=query,        # BEV 刚获取了时序信息
+                        key=register,
+                        value=register)
+                    query = self.reg_to_bev_norm(query + delta_bev)
+                    identity = query
 
             elif layer == 'norm':
                 query = self.norms[norm_index](query)
@@ -387,10 +431,19 @@ class BEVFormerLayer(MyCustomBaseTransformerLayer):
                     **kwargs)
                 attn_index += 1
                 identity = query
+                
+                # ====== SCA 之后：register 从 BEV 提取全局摘要 ======
+                if register is not None:
+                    delta_reg, _ = self.bev_to_reg(
+                        query=register,     # register 提取最新信息
+                        key=query,          # BEV 刚获取了空间信息
+                        value=query)
+                    register = self.bev_to_reg_norm(register + delta_reg)
+
 
             elif layer == 'ffn':
                 query = self.ffns[ffn_index](
                     query, identity if self.pre_norm else None)
                 ffn_index += 1
 
-        return query
+        return query, register
