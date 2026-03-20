@@ -189,6 +189,20 @@ class SSR(MVXTwoStageDetector):
         
         losses = self.pts_bbox_head.loss(*loss_inputs, img_metas=img_metas)
 
+        # ====== Register 多样性 Loss ======
+        register_feat = outs.get('register_feat', None)
+        if register_feat is not None:
+            # register_feat: [bs, 16, 256]
+            reg_norm = F.normalize(register_feat, dim=-1)  # [bs, 16, 256]
+            # 计算 token 间余弦相似度矩阵
+            sim_matrix = torch.bmm(reg_norm, reg_norm.transpose(1, 2))  # [bs, 16, 16]
+            # 排除对角线（自身相似度=1）
+            K = register_feat.shape[1]
+            mask = ~torch.eye(K, dtype=torch.bool, device=sim_matrix.device).unsqueeze(0)
+            # 惩罚非对角线的正相似度
+            loss_reg_div = sim_matrix[mask].clamp(min=0).mean()
+            losses['loss_reg_diversity'] = loss_reg_div * 0.1  # 权重0.5
+
         if self.latent_world_model is not None:
             act_query = outs['act_query']
             # act_pos = outs['act_pos']

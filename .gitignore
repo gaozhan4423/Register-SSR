@@ -3,5 +3,8 @@
 *.pkl
 *.log
 *.json
+__pycache__/
+*.pyc
 workspace/
 test/
+data/
