@@ -398,7 +398,7 @@ class SSRHead(DETRHead):
                                device=bev_queries.device).to(dtype)
         bev_pos = self.positional_encoding(bev_mask).to(dtype)
 
-        bev_embed = self.transformer.get_bev_features(
+        bev_embed, register_feat = self.transformer.get_bev_features(
                 mlvl_feats,
                 bev_queries,
                 self.bev_h,
@@ -410,7 +410,7 @@ class SSRHead(DETRHead):
                 prev_bev=prev_bev,
             )
         if only_bev:
-            return bev_embed
+            return bev_embed, register_feat
 
         pos_embd = bev_pos.flatten(2).permute(0, 2, 1)
         cmd = cmd[0, 0, 0]
@@ -463,6 +463,7 @@ class SSRHead(DETRHead):
 
         outs = {
             'bev_embed': bev_embed,
+            'register_feat': register_feat,
             'scene_query': latent_query,
             'act_query': act_query,
             # 'act_pos': act_pos,

@@ -141,6 +141,7 @@ model = dict(
                 pc_range=point_cloud_range,
                 num_points_in_pillar=4,
                 return_intermediate=False,
+                num_register=32,
                 transformerlayers=dict(
                     type='BEVFormerLayer',
                     attn_cfgs=[

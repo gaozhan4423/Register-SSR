@@ -31,6 +31,8 @@ from projects.mmdet3d_plugin.SSR.planner.metric_stp3 import PlanningMetric
 from .tokenlearner import TokenFuser
 import torch.nn.functional as F
 import torch.nn as nn
+import json
+import os
 
 
 @DETECTORS.register_module()
@@ -94,6 +96,13 @@ class SSR(MVXTwoStageDetector):
                 if p.dim() > 1:
                     torch.nn.init.xavier_uniform_(p)
             self.loss_bev = build_loss(loss_bev)
+                # ====== Register 统计 ======
+        self._reg_stats = {
+            'sample_count': 0,
+            'intra_offdiag': [],    # 同帧 token 间相似度（检查分化）
+            'inter_diag': [],       # 帧间对角线（检查角色稳定性）
+            'inter_offdiag': [],    # 帧间非对角线
+        }
 
     def extract_img_feat(self, img, img_metas, len_queue=None):
         """Extract features of images."""
@@ -149,6 +158,7 @@ class SSR(MVXTwoStageDetector):
                           map_gt_bboxes_ignore=None,
                           prev_bev=None,
                           next_bev=None,
+                          next_register=None,
                           ego_his_trajs=None,
                           ego_fut_trajs=None,
                           ego_fut_masks=None,
@@ -193,6 +203,11 @@ class SSR(MVXTwoStageDetector):
 
             loss_bev = self.loss_bev(pred_bev, next_bev.detach())
             losses.update(loss_bev=loss_bev)
+            
+            # ====== Register 帧间统计 ======
+            register_feat = outs.get('register_feat', None)
+            if register_feat is not None and next_register is not None:
+                self._compute_register_stats(register_feat.detach(), next_register.detach())
 
         return losses
 
@@ -229,7 +244,7 @@ class SSR(MVXTwoStageDetector):
                 img_metas = [each[i] for each in img_metas_list]
                 img_feats = [each_scale[:, i] for each_scale in img_feats_list]
                 cmd = prev_cmd[:, i, ...]
-                prev_bev = self.pts_bbox_head(
+                prev_bev, _ = self.pts_bbox_head(
                     img_feats, img_metas, prev_bev=prev_bev, only_bev=True, cmd=cmd)
             self.train()
             return prev_bev
@@ -240,10 +255,10 @@ class SSR(MVXTwoStageDetector):
         self.eval()
         with torch.no_grad():
             img_feats = self.extract_feat(img=img, img_metas=img_metas)
-            next_bev = self.pts_bbox_head(
+            next_bev, next_register = self.pts_bbox_head(
                     img_feats, img_metas, only_bev=True)
             self.train()
-            return next_bev
+            return next_bev, next_register
 
     # @auto_fp16(apply_to=('img', 'points'))
     @force_fp32(apply_to=('img','points','prev_bev'))
@@ -314,7 +329,7 @@ class SSR(MVXTwoStageDetector):
         next_img_metas = [each[len_queue-1] for each in img_metas]
 
         prev_bev = self.obtain_history_bev(prev_img, prev_img_metas, prev_cmd) if len_queue > 1 else None
-        next_bev = self.obtain_next_bev(next_img, next_img_metas)
+        next_bev, next_register = self.obtain_next_bev(next_img, next_img_metas)
 
         img_metas = [each[len_queue-2] for each in img_metas]
         img_feats = self.extract_feat(img=img, img_metas=img_metas)
@@ -322,6 +337,7 @@ class SSR(MVXTwoStageDetector):
         losses_pts = self.forward_pts_train(img_feats, gt_bboxes_3d, gt_labels_3d,
                                             map_gt_bboxes_3d, map_gt_labels_3d, img_metas,
                                             gt_bboxes_ignore, map_gt_bboxes_ignore, prev_bev, next_bev,
+                                            next_register=next_register,
                                             ego_his_trajs=ego_his_trajs, ego_fut_trajs=ego_fut_trajs,
                                             ego_fut_masks=ego_fut_masks, ego_fut_cmd=ego_fut_cmd,
                                             ego_lcf_feat=ego_lcf_feat, gt_attr_labels=gt_attr_labels)
@@ -622,3 +638,88 @@ class SSR(MVXTwoStageDetector):
 
     def set_epoch(self, epoch): 
         self.pts_bbox_head.epoch = epoch
+    
+    def _compute_register_stats(self, curr_feat, next_feat):
+        """
+        计算 register token 的分化程度和帧间稳定性。
+        
+        curr_feat: [bs, K, C] 当前帧的 register features
+        next_feat: [bs, K, C] 下一帧的 register features
+        """
+        if torch.distributed.is_available() and torch.distributed.get_rank() != 0:
+            return
+        with torch.no_grad():
+            K = curr_feat.shape[1]
+            
+            # --- 当前帧内：token 间去相关化程度 ---
+            tokens_curr = F.normalize(curr_feat[0], dim=-1)  # [K, C]
+            sim_intra = torch.mm(tokens_curr, tokens_curr.t())  # [K, K]
+            mask = ~torch.eye(K, dtype=torch.bool, device=sim_intra.device)
+            intra_offdiag = sim_intra[mask].mean().item()
+            
+            # --- 帧间：token 角色稳定性 ---
+            tokens_next = F.normalize(next_feat[0], dim=-1)  # [K, C]
+            sim_cross = torch.mm(tokens_curr, tokens_next.t())  # [K, K]
+            inter_diag = sim_cross.diag().mean().item()
+            inter_offdiag = sim_cross[mask].mean().item()
+            
+            self._reg_stats['intra_offdiag'].append(intra_offdiag)
+            self._reg_stats['inter_diag'].append(inter_diag)
+            self._reg_stats['inter_offdiag'].append(inter_offdiag)
+            self._reg_stats['sample_count'] += 1
+            
+            count = self._reg_stats['sample_count']
+            
+            # 每 200 个样本打印一次
+            if count % 200 == 0:
+                recent = min(200, len(self._reg_stats['intra_offdiag']))
+                intra_mean = sum(self._reg_stats['intra_offdiag'][-recent:]) / recent
+                diag_mean = sum(self._reg_stats['inter_diag'][-recent:]) / recent
+                offdiag_mean = sum(self._reg_stats['inter_offdiag'][-recent:]) / recent
+                gap = diag_mean - offdiag_mean
+                
+                if intra_mean < 0.7 and gap > 0.1:
+                    verdict = "GREEN"
+                elif intra_mean < 0.85 or gap > 0.05:
+                    verdict = "YELLOW"
+                else:
+                    verdict = "RED"
+                
+                print(f"\n{'='*60}")
+                print(f"Register Stats @ {count} samples")
+                print(f"  intra_offdiag = {intra_mean:.4f}  (分化: <0.7 好)")
+                print(f"  inter_diag    = {diag_mean:.4f}  (角色稳定: 越高越好)")
+                print(f"  inter_offdiag = {offdiag_mean:.4f}")
+                print(f"  gap           = {gap:.4f}  (>0.1 好)")
+                print(f"  verdict       = {verdict}")
+                print(f"{'='*60}\n")
+            
+            # 每 1000 个样本保存一次
+            if count % 1000 == 0:
+                self._save_register_stats()
+    
+    
+    def _save_register_stats(self):
+        """保存统计结果"""
+        if torch.distributed.is_available() and torch.distributed.get_rank() != 0:
+            return
+        save_dir = './register_stats'
+        os.makedirs(save_dir, exist_ok=True)
+        
+        count = self._reg_stats['sample_count']
+        intra = self._reg_stats['intra_offdiag']
+        diag = self._reg_stats['inter_diag']
+        offdiag = self._reg_stats['inter_offdiag']
+        
+        summary = {
+            'sample_count': count,
+            'intra_offdiag_mean': sum(intra) / len(intra),
+            'inter_diag_mean': sum(diag) / len(diag),
+            'inter_offdiag_mean': sum(offdiag) / len(offdiag),
+            'gap_mean': sum(diag) / len(diag) - sum(offdiag) / len(offdiag),
+        }
+        
+        filepath = os.path.join(save_dir, f'register_stats_{count}.json')
+        with open(filepath, 'w') as f:
+            json.dump(summary, f, indent=2)
+        print(f"[Register Stats] Saved to {filepath}")

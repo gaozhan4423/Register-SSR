@@ -291,7 +291,7 @@ class SSRPerceptionTransformer(BaseModule):
         feat_flatten = feat_flatten.permute(
             0, 2, 1, 3)  # (num_cam, H*W, bs, embed_dims)
 
-        bev_embed = self.encoder(
+        bev_embed, register = self.encoder(
             bev_queries,
             feat_flatten,
             feat_flatten,
@@ -305,7 +305,7 @@ class SSRPerceptionTransformer(BaseModule):
             **kwargs
         )
 
-        return bev_embed
+        return bev_embed, register
 
     # TODO apply fp16 to this module cause grad_norm NAN
     # @auto_fp16(apply_to=('mlvl_feats', 'bev_queries', 'object_query_embed', 'prev_bev', 'bev_pos'))
@@ -361,7 +361,7 @@ class SSRPerceptionTransformer(BaseModule):
                     otherwise None.
         """
 
-        bev_embed = self.get_bev_features(
+        bev_embed, register = self.get_bev_features(
             mlvl_feats,
             bev_queries,
             bev_h,
