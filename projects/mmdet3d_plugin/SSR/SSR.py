@@ -201,7 +201,7 @@ class SSR(MVXTwoStageDetector):
             mask = ~torch.eye(K, dtype=torch.bool, device=sim_matrix.device).unsqueeze(0)
             # 惩罚非对角线的正相似度
             loss_reg_div = sim_matrix[mask].clamp(min=0).mean()
-            losses['loss_reg_diversity'] = loss_reg_div * 0.1  # 权重0.5
+            losses['loss_reg_diversity'] = loss_reg_div * 0.1  # 权重
 
         if self.latent_world_model is not None:
             act_query = outs['act_query']
