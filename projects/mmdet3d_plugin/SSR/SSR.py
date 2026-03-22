@@ -91,12 +91,21 @@ class SSR(MVXTwoStageDetector):
         self.tokenfuser = TokenFuser(16, 256)
 
         if self.latent_world_model is not None:
+            latent_wm_cfg = copy.deepcopy(latent_world_model)
             self.latent_world_model = build_transformer_layer_sequence(self.latent_world_model)
             for p in self.latent_world_model.parameters():
                 if p.dim() > 1:
                     torch.nn.init.xavier_uniform_(p)
             self.loss_bev = build_loss(loss_bev)
-                # ====== Register 统计 ======
+            
+            # ====== Register World Model（结构同 latent_world_model）======
+            self.reg_world_model = build_transformer_layer_sequence(latent_wm_cfg)
+            for p in self.reg_world_model.parameters():
+                if p.dim() > 1:
+                    torch.nn.init.xavier_uniform_(p)
+            # ====== End ======
+            
+        # ====== Register 统计 ======
         self._reg_stats = {
             'sample_count': 0,
             'intra_offdiag': [],    # 同帧 token 间相似度（检查分化）
@@ -217,6 +226,23 @@ class SSR(MVXTwoStageDetector):
 
             loss_bev = self.loss_bev(pred_bev, next_bev.detach())
             losses.update(loss_bev=loss_bev)
+            
+            # ====== 新增：Register 空间世界模型 → 直接 MSE loss ======
+            reg_act_query = outs.get('reg_act_query', None)
+            register_feat = outs.get('register_feat', None)
+            if reg_act_query is not None and next_register is not None:
+                reg_pred = self.reg_world_model(
+                    query=reg_act_query,      # [16, bs, 256]
+                    key=reg_act_query,
+                    value=reg_act_query
+                )   # [16, bs, 256]
+
+                # 直接在 register 空间做 MSE，不需要 TokenFuser！
+                loss_reg_wm = F.mse_loss(
+                    reg_pred.permute(1, 0, 2),        # [bs, 16, 256]
+                    next_register.detach()             # [bs, 16, 256]
+                )
+                losses['loss_reg_wm'] = loss_reg_wm * 0.1   # 权重可调
             
             # ====== Register 帧间统计 ======
             register_feat = outs.get('register_feat', None)

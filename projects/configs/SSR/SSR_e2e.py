@@ -252,6 +252,7 @@ model = dict(
 
 dataset_type = 'VADCustomNuScenesDataset'
 data_root = 'data/nuscenes/'
+load_from = 'workspace/ssr_001/latest.pth'
 file_client_args = dict(backend='disk')
 
 train_pipeline = [

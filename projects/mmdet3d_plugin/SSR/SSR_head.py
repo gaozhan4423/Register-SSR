@@ -348,6 +348,7 @@ class SSRHead(DETRHead):
 
         self.action_mln = MLN(self.fut_ts*2)
         self.pos_mln = MLN(self.fut_ts*2)
+        self.reg_action_mln = MLN(self.fut_ts*2)
 
     def init_weights(self):
         """Initialize weights of the DeformDETR head."""
@@ -460,6 +461,11 @@ class SSRHead(DETRHead):
 
         act_query = self.action_mln(latent_query, wp_vector)
         # act_pos = self.pos_mln(latent_pos[:self.num_scenes, ...], wp_vector)
+        
+        reg_act_query = self.reg_action_mln(
+            register_feat.permute(1, 0, 2),   # [bs,16,256] → [16,bs,256]
+            wp_vector
+        )   # [16, bs, 256]
 
         outs = {
             'bev_embed': bev_embed,
@@ -467,6 +473,7 @@ class SSRHead(DETRHead):
             'scene_query': latent_query,
             'act_query': act_query,
             # 'act_pos': act_pos,
+            'reg_act_query': reg_act_query,
             'ego_fut_preds': outputs_ego_trajs,
         }
 
