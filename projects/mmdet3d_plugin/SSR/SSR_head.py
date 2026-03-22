@@ -341,14 +341,16 @@ class SSRHead(DETRHead):
         self.navi_se = SELayer(self.embed_dims)
 
         self.way_point = nn.Embedding(self.ego_fut_mode*self.fut_ts, self.embed_dims * 2)
-        self.tokenlearner = TokenLearnerV11(self.num_scenes, self.embed_dims * 2)
+        # self.tokenlearner = TokenLearnerV11(self.num_scenes, self.embed_dims * 2)
 
         self.latent_decoder = build_transformer_layer_sequence(self.latent_decoder)
-        self.way_decoder = build_transformer_layer_sequence(self.way_decoder)
+        self.way_decoder = build_transformer_layer_sequence(self.way_decoder) 
+        self.reg_navi_se = SELayer(self.embed_dims)
+        self.register_pos = nn.Parameter(torch.randn(self.num_scenes, self.embed_dims) * 0.02)
 
         self.action_mln = MLN(self.fut_ts*2)
         self.pos_mln = MLN(self.fut_ts*2)
-        self.reg_action_mln = MLN(self.fut_ts*2)
+        # self.reg_action_mln = MLN(self.fut_ts*2)
 
     def init_weights(self):
         """Initialize weights of the DeformDETR head."""
@@ -413,70 +415,59 @@ class SSRHead(DETRHead):
         if only_bev:
             return bev_embed, register_feat
 
-        pos_embd = bev_pos.flatten(2).permute(0, 2, 1)
+        # ========== 导航引导 ==========
         cmd = cmd[0, 0, 0]
         cmd_idx = torch.nonzero(cmd)[0, 0]
-
         navi_embed = self.navi_embedding.weight[cmd_idx][None, None]
-        bev_navi_embed = self.navi_se(bev_embed, navi_embed)
-
-        bev_query = torch.cat((bev_navi_embed, pos_embd), -1)
-
-        learned_latent_query, selected = self.tokenlearner(bev_query)
-
-        learned_latent_query=learned_latent_query.permute(1, 0, 2)
-        latent_query, latent_pos = torch.split(
-            learned_latent_query, self.embed_dims, dim=2)
-
+        
+        # 用导航命令调制 register（替代原来对 BEV 的 navi_se）
+        register_navi = self.reg_navi_se(register_feat, navi_embed)  # [bs, 16, 256]
+ 
+        # ========== 稀疏场景精炼 ==========
+        latent_query = register_navi.permute(1, 0, 2)   # [16, bs, 256]
+        latent_pos = self.register_pos.unsqueeze(1).expand(-1, bs, -1)  # [16, bs, 256]
+        
         latent_query = self.latent_decoder(
                 query=latent_query,
                 key=latent_query,
                 value=latent_query,
                 query_pos=latent_pos,
                 key_pos=latent_pos)
-
+ 
+        # ========== 轨迹解码（和原来完全一样）==========
         way_point = self.way_point.weight.to(dtype)
         wp_pos, way_point = torch.split(
             way_point, self.embed_dims, dim=1)
-
+ 
         wp_pos = wp_pos.unsqueeze(0).expand(bs, -1, -1)
         way_point = way_point.unsqueeze(0).expand(bs, -1, -1)
         wp_pos = wp_pos.permute(1, 0, 2)
         way_point = way_point.permute(1, 0, 2)
-
+ 
         way_point = self.way_decoder(
                 query=way_point,
                 key=latent_query,
                 value=latent_query,
                 query_pos=wp_pos,
                 key_pos=latent_pos)
-
+ 
         outputs_ego_trajs = self.ego_fut_decoder(way_point)
-        outputs_ego_trajs = outputs_ego_trajs.permute(1, 0, 2). view(bs, 
+        outputs_ego_trajs = outputs_ego_trajs.permute(1, 0, 2).view(bs, 
                                                       self.ego_fut_mode, self.fut_ts, 2)
-        outputs_ego_trajs_fut=outputs_ego_trajs[:,cmd_idx,...]
+        outputs_ego_trajs_fut = outputs_ego_trajs[:, cmd_idx, ...]
         wp_vector = outputs_ego_trajs_fut.reshape(-1)
-
         wp_vector = wp_vector.unsqueeze(0).unsqueeze(0)
-
+ 
+        # ========== 世界模型 Action Encoding ==========
         act_query = self.action_mln(latent_query, wp_vector)
-        # act_pos = self.pos_mln(latent_pos[:self.num_scenes, ...], wp_vector)
-        
-        reg_act_query = self.reg_action_mln(
-            register_feat.permute(1, 0, 2),   # [bs,16,256] → [16,bs,256]
-            wp_vector
-        )   # [16, bs, 256]
-
+ 
         outs = {
-            'bev_embed': bev_embed,
-            'register_feat': register_feat,
-            'scene_query': latent_query,
-            'act_query': act_query,
-            # 'act_pos': act_pos,
-            'reg_act_query': reg_act_query,
+            'bev_embed': bev_embed,          # 仍需保留：用于 prev_bev 时序传递
+            'register_feat': register_feat,   # 用于 diversity loss 和统计
+            'act_query': act_query,           # 用于世界模型预测
             'ego_fut_preds': outputs_ego_trajs,
         }
-
+ 
         return outs
 
     @force_fp32(apply_to=('preds_dicts'))

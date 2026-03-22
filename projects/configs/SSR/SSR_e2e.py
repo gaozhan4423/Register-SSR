@@ -141,7 +141,7 @@ model = dict(
                 pc_range=point_cloud_range,
                 num_points_in_pillar=4,
                 return_intermediate=False,
-                num_register=32,
+                num_register=16,
                 transformerlayers=dict(
                     type='BEVFormerLayer',
                     attn_cfgs=[
@@ -252,7 +252,7 @@ model = dict(
 
 dataset_type = 'VADCustomNuScenesDataset'
 data_root = 'data/nuscenes/'
-load_from = 'workspace/ssr_001/latest.pth'
+# load_from = 'workspace/ssr_001/latest.pth'
 file_client_args = dict(backend='disk')
 
 train_pipeline = [

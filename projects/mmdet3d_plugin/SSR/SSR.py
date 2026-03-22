@@ -87,16 +87,11 @@ class SSR(MVXTwoStageDetector):
 
         self.planning_metric = None
         self.embed_dims = 256
-        self.latent_world_model = latent_world_model
-        self.tokenfuser = TokenFuser(16, 256)
-
-        if self.latent_world_model is not None:
+        # self.latent_world_model = latent_world_model
+        # self.tokenfuser = TokenFuser(16, 256)
+        self.reg_world_model = None
+        if latent_world_model is not None:
             latent_wm_cfg = copy.deepcopy(latent_world_model)
-            self.latent_world_model = build_transformer_layer_sequence(self.latent_world_model)
-            for p in self.latent_world_model.parameters():
-                if p.dim() > 1:
-                    torch.nn.init.xavier_uniform_(p)
-            self.loss_bev = build_loss(loss_bev)
             
             # ====== Register World Model（结构同 latent_world_model）======
             self.reg_world_model = build_transformer_layer_sequence(latent_wm_cfg)
@@ -210,44 +205,28 @@ class SSR(MVXTwoStageDetector):
             mask = ~torch.eye(K, dtype=torch.bool, device=sim_matrix.device).unsqueeze(0)
             # 惩罚非对角线的正相似度
             loss_reg_div = sim_matrix[mask].clamp(min=0).mean()
-            losses['loss_reg_diversity'] = loss_reg_div * 0.1  # 权重
+            losses['loss_reg_diversity'] = loss_reg_div * 0.02  # 权重
 
-        if self.latent_world_model is not None:
+
+        if next_register is not None:
             act_query = outs['act_query']
-            # act_pos = outs['act_pos']
-            bev_embed = outs['bev_embed']
-
-            pred_latent = self.latent_world_model(
-                    query=act_query,
-                    key=act_query,
-                    value=act_query)
-            
-            pred_bev = self.tokenfuser(pred_latent.permute(1, 0, 2), bev_embed)
-
-            loss_bev = self.loss_bev(pred_bev, next_bev.detach())
-            losses.update(loss_bev=loss_bev)
-            
-            # ====== 新增：Register 空间世界模型 → 直接 MSE loss ======
-            reg_act_query = outs.get('reg_act_query', None)
-            register_feat = outs.get('register_feat', None)
-            if reg_act_query is not None and next_register is not None:
-                reg_pred = self.reg_world_model(
-                    query=reg_act_query,      # [16, bs, 256]
-                    key=reg_act_query,
-                    value=reg_act_query
-                )   # [16, bs, 256]
-
-                # 直接在 register 空间做 MSE，不需要 TokenFuser！
-                loss_reg_wm = F.mse_loss(
-                    reg_pred.permute(1, 0, 2),        # [bs, 16, 256]
-                    next_register.detach()             # [bs, 16, 256]
-                )
-                losses['loss_reg_wm'] = loss_reg_wm * 0.1   # 权重可调
-            
-            # ====== Register 帧间统计 ======
-            register_feat = outs.get('register_feat', None)
-            if register_feat is not None and next_register is not None:
-                self._compute_register_stats(register_feat.detach(), next_register.detach())
+            # 在 register 空间直接预测未来（不需要 TokenFuser 回退到密集 BEV）
+            reg_pred = self.reg_world_model(
+                query=act_query,
+                key=act_query,
+                value=act_query
+            )   # [16, bs, 256]
+ 
+            loss_reg_wm = F.mse_loss(
+                reg_pred.permute(1, 0, 2),       # [bs, 16, 256]
+                next_register.detach()            # [bs, 16, 256]
+            )
+            losses['loss_reg_wm'] = loss_reg_wm * 0.1
+        
+        # ====== Register 帧间统计 ======
+        register_feat = outs.get('register_feat', None)
+        if register_feat is not None and next_register is not None:
+            self._compute_register_stats(register_feat.detach(), next_register.detach())
 
         return losses
 
