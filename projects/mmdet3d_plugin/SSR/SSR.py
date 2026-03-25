@@ -221,7 +221,7 @@ class SSR(MVXTwoStageDetector):
                 reg_pred.permute(1, 0, 2),       # [bs, 16, 256]
                 next_register.detach()            # [bs, 16, 256]
             )
-            losses['loss_reg_wm'] = loss_reg_wm * 0.2
+            losses['loss_reg_wm'] = loss_reg_wm * 0.1
         
         # ====== Register 帧间统计 ======
         register_feat = outs.get('register_feat', None)
