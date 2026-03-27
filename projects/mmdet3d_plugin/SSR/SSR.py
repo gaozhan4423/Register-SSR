@@ -88,7 +88,7 @@ class SSR(MVXTwoStageDetector):
         self.planning_metric = None
         self.embed_dims = 256
         # self.latent_world_model = latent_world_model
-        # self.tokenfuser = TokenFuser(16, 256)
+        # self.tokenfuser = TokenFuser(K, C)
         self.reg_world_model = None
         if latent_world_model is not None:
             latent_wm_cfg = copy.deepcopy(latent_world_model)
@@ -196,10 +196,10 @@ class SSR(MVXTwoStageDetector):
         # ====== Register 多样性 Loss ======
         register_feat = outs.get('register_feat', None)
         if register_feat is not None:
-            # register_feat: [bs, 16, 256]
-            reg_norm = F.normalize(register_feat, dim=-1)  # [bs, 16, 256]
+            # register_feat: [bs, K, C]
+            reg_norm = F.normalize(register_feat, dim=-1)  # [bs, K, C]
             # 计算 token 间余弦相似度矩阵
-            sim_matrix = torch.bmm(reg_norm, reg_norm.transpose(1, 2))  # [bs, 16, 16]
+            sim_matrix = torch.bmm(reg_norm, reg_norm.transpose(1, 2))  # [bs, K, K]
             # 排除对角线（自身相似度=1）
             K = register_feat.shape[1]
             mask = ~torch.eye(K, dtype=torch.bool, device=sim_matrix.device).unsqueeze(0)
@@ -215,11 +215,11 @@ class SSR(MVXTwoStageDetector):
                 query=act_query,
                 key=act_query,
                 value=act_query
-            )   # [16, bs, 256]
+            )   # [K, bs, C]
  
             loss_reg_wm = F.mse_loss(
-                reg_pred.permute(1, 0, 2),       # [bs, 16, 256]
-                next_register.detach()            # [bs, 16, 256]
+                reg_pred.permute(1, 0, 2),       # [bs, K, C]
+                next_register.detach()            # [bs, K, C]
             )
             losses['loss_reg_wm'] = loss_reg_wm * 0.1
         

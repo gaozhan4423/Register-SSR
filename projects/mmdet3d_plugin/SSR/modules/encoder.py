@@ -213,7 +213,7 @@ class BEVFormerEncoder(TransformerLayerSequence):
 
                 # ====== 初始化 register ======
         register = self.register_tokens.unsqueeze(0).expand(bs, -1, -1)
-        # register: [bs, 16, 256]
+        # register: [bs, K, C]
         
         for lid, layer in enumerate(self.layers):
             output, register = layer(

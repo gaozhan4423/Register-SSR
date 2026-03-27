@@ -153,7 +153,8 @@ class SSRHead(DETRHead):
                     type='ChamferDistance',loss_src_weight=1.0,loss_dst_weight=1.0
                  ),
                  loss_map_dir=dict(type='PtsDirCosLoss', loss_weight=2.0),
-                 num_scenes=16,
+                 num_scenes=None,
+                 num_register=None,
                  latent_decoder=None,
                  way_decoder=None,
                  ego_fut_mode=3,
@@ -174,7 +175,22 @@ class SSRHead(DETRHead):
         self.ego_fut_mode = ego_fut_mode
         self.ego_lcf_feat_idx = ego_lcf_feat_idx
         self.valid_fut_ts = valid_fut_ts
+        encoder_num_register = None
+        if transformer is not None:
+            encoder_cfg = transformer.get('encoder', None)
+            if isinstance(encoder_cfg, dict):
+                encoder_num_register = encoder_cfg.get('num_register', None)
+        if num_register is None:
+            num_register = encoder_num_register
+        if num_scenes is None:
+            num_scenes = num_register if num_register is not None else 16
+        if num_register is not None and num_scenes != num_register:
+            raise ValueError(
+                f"Mismatch between num_scenes ({num_scenes}) and "
+                f"num_register ({num_register})."
+            )
         self.num_scenes = num_scenes
+        self.num_register = self.num_scenes
 
         if loss_traj_cls['use_sigmoid'] == True:
             self.traj_num_cls = 1
@@ -341,12 +357,12 @@ class SSRHead(DETRHead):
         self.navi_se = SELayer(self.embed_dims)
 
         self.way_point = nn.Embedding(self.ego_fut_mode*self.fut_ts, self.embed_dims * 2)
-        # self.tokenlearner = TokenLearnerV11(self.num_scenes, self.embed_dims * 2)
+        # self.tokenlearner = TokenLearnerV11(self.num_register, self.embed_dims * 2)
 
         self.latent_decoder = build_transformer_layer_sequence(self.latent_decoder)
         self.way_decoder = build_transformer_layer_sequence(self.way_decoder) 
         self.reg_navi_se = SELayer(self.embed_dims)
-        self.register_pos = nn.Parameter(torch.randn(self.num_scenes, self.embed_dims) * 0.02)
+        self.register_pos = nn.Parameter(torch.randn(self.num_register, self.embed_dims) * 0.02)
 
         self.action_mln = MLN(self.fut_ts*2)
         self.pos_mln = MLN(self.fut_ts*2)
@@ -421,11 +437,16 @@ class SSRHead(DETRHead):
         navi_embed = self.navi_embedding.weight[cmd_idx][None, None]
         
         # 用导航命令调制 register（替代原来对 BEV 的 navi_se）
-        register_navi = self.reg_navi_se(register_feat, navi_embed)  # [bs, 16, 256]
+        register_navi = self.reg_navi_se(register_feat, navi_embed)  # [bs, K, 256]
  
         # ========== 稀疏场景精炼 ==========
-        latent_query = register_navi.permute(1, 0, 2)   # [16, bs, 256]
-        latent_pos = self.register_pos.unsqueeze(1).expand(-1, bs, -1)  # [16, bs, 256]
+        latent_query = register_navi.permute(1, 0, 2)   # [K, bs, 256]
+        latent_pos = self.register_pos.unsqueeze(1).expand(-1, bs, -1)  # [K, bs, 256]
+        if latent_query.size(0) != latent_pos.size(0):
+            raise RuntimeError(
+                f"register token mismatch: encoder outputs {latent_query.size(0)} "
+                f"tokens, but head positional embeddings have {latent_pos.size(0)}."
+            )
         
         latent_query = self.latent_decoder(
                 query=latent_query,
